@@ -177,6 +177,33 @@ function statusReadToken(token, config) {
 }
 // Separater, automatisch erneuerter Admin-API-Token für den Kundenstatus.
 // Keine Änderung an bestehenden Render-Variablen oder am Konfigurator-Token.
+// Ausschließlich technische Diagnoseinformationen, niemals Antworttexte,
+// Kundenkennungen, Signaturen, Tokens, Header oder Zugangsdaten protokollieren.
+function statusTechnicalError(type, error) {
+  const name = ["AbortError", "FetchError", "TypeError", "SyntaxError", "ReferenceError"].includes(error?.name) ? error.name : "Error";
+  const code = ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "ERR_INVALID_ARG_TYPE"].includes(error?.code) ? " / " + error.code : "";
+  console.error("Kundenstatus: " + type + " (" + name + code + ").");
+}
+function statusGraphqlDiagnostic(response, data) {
+  const knownCodes = ["ACCESS_DENIED", "THROTTLED", "MAX_COST_EXCEEDED", "INTERNAL_SERVER_ERROR", "GRAPHQL_VALIDATION_FAILED", "undefinedField", "argumentNotAccepted", "variableMismatch", "invalidValue", "selectionMismatch", "invalidSelection", "variableNotUsed", "invalidType", "NOT_FOUND"];
+  const allowedFields = ["customer", "orders", "nodes", "lineItems", "product", "customAttributes", "progress", "payout", "metafield", "compareDigest", "value", "id", "name", "createdAt", "cancelledAt", "closed", "displayFinancialStatus", "title", "currentQuantity", "key", "pageInfo", "hasNextPage", "endCursor", "metafieldsSet"];
+  const errors = Array.isArray(data?.errors) ? data.errors.slice(0,5).map(e => {
+    const code = knownCodes.includes(e?.extensions?.code) ? e.extensions.code : "UNBEKANNT";
+    const field = allowedFields.includes(e?.extensions?.fieldName) ? e.extensions.fieldName : "";
+    const path = Array.isArray(e?.path) ? e.path.filter(p => allowedFields.includes(p)).join(".") : "";
+    const msg = String(e?.message || "");
+    const category = /access denied|protected customer data|permission|scope/i.test(msg) ? "Berechtigung" :
+      /cost|throttl/i.test(msg) ? "Abfragelimit" :
+      /doesn't exist|does not exist|not defined|unknown field|not accepted/i.test(msg) ? "Schema" : "";
+    return [code, category, field, path].filter(Boolean).join(" / ");
+  }) : [];
+  const cost = data?.extensions?.cost?.requestedQueryCost;
+  const maxCost = data?.errors?.[0]?.extensions?.maxCost;
+  console.error("Kundenstatus: GraphQL HTTP " + response.status +
+    (errors.length ? " | " + errors.join("; ") : " | keine gültigen GraphQL-Daten") +
+    (Number.isFinite(cost) ? " | Abfragekosten: " + cost : "") +
+    (Number.isFinite(maxCost) ? " | Maximum: " + maxCost : ""));
+}
 let statusCachedAccess = null, statusAccessFlight = null;
 async function statusAccessToken(config, rejectedToken = null) {
   if (config.token) return config.token; // gezielt hinterlegter Status-Token, falls vorhanden
@@ -192,7 +219,12 @@ async function statusAccessToken(config, rejectedToken = null) {
         body:new URLSearchParams({grant_type:"client_credentials",client_id:config.clientId,client_secret:config.secret}).toString(),
         signal:controller.signal
       });
-      const data=await response.json();
+      let data;
+      try { data=await response.json(); }
+      catch (_) {
+        console.error("Kundenstatus: Token-Endpunkt HTTP "+response.status+" / keine JSON-Antwort.");
+        throw new Error("Status-Tokenantwort nicht lesbar.");
+      }
       if(!response.ok || typeof data.access_token!=="string" || !data.access_token ||
         !Number.isFinite(Number(data.expires_in)) || Number(data.expires_in)<=60) {
         console.error("Kundenstatus: Shopify-Token konnte nicht abgerufen werden (HTTP "+response.status+").");
@@ -206,6 +238,9 @@ async function statusAccessToken(config, rejectedToken = null) {
       }
       statusCachedAccess={token:data.access_token,expiresAt:Date.now()+Number(data.expires_in)*1000-60000};
       return statusCachedAccess.token;
+    }catch(error){
+      statusTechnicalError("Token-Abruf fehlgeschlagen",error);
+      throw error;
     }finally{clearTimeout(timeout);}
   })();
   try{return await statusAccessFlight;}
@@ -227,12 +262,20 @@ async function statusShopify(config, query, variables) {
         accessToken=await statusAccessToken(config,accessToken);
         continue;
       }
-      const data = await response.json();
-      if (!response.ok || data.errors?.length || !data.data) {
-        // Keine Daten, Header oder Zugangsschlüssel aus Shopify-Antworten protokollieren.
-        throw new Error("Status API HTTP " + response.status + " / GraphQL-Anfrage fehlgeschlagen.");
+      let data;
+      try { data=await response.json(); }
+      catch (_) {
+        console.error("Kundenstatus: GraphQL HTTP "+response.status+" / keine JSON-Antwort.");
+        throw new Error("Status-GraphQL-Antwort nicht lesbar.");
+      }
+      if (!response.ok || data?.errors?.length || !data?.data) {
+        statusGraphqlDiagnostic(response,data);
+        throw new Error("Status API / GraphQL-Anfrage fehlgeschlagen.");
       }
       return data.data;
+    } catch (error) {
+      statusTechnicalError("GraphQL-Abruf fehlgeschlagen",error);
+      throw error;
     } finally { clearTimeout(timeout); }
   }
   throw new Error("Status API nicht verfügbar.");
@@ -314,14 +357,15 @@ function statusOrderView(order, payout, config) {
 async function statusDashboard(config, customer) {
   const id="gid://shopify/Customer/"+customer;
   let cursor=null, payout=null, payoutOrderId=null, orders=[], more=false;
-  // Begrenzte, paginierte Abfrage. Normalerweise nur eine Anfrage pro Kundenkonto.
-  for (let page=0;page<10;page++) {
+  // Kleine Seiten reduzieren die angeforderten GraphQL-Kosten der verschachtelten Bestellpositionen.
+  // Unverändert bis zu 150 Bestellungen; normalerweise nur eine Anfrage pro Kundenkonto.
+  for (let page=0;page<30;page++) {
     const data=await statusShopify(config,`
       query MidlifeartCustomerStatus($id: ID!, $cursor: String) {
         customer(id:$id) {
           id
           payout: metafield(namespace:"midlifeart", key:"payout_submitted_at") { value }
-          orders(first:15, after:$cursor, reverse:true) {
+          orders(first:5, after:$cursor, reverse:true) {
             pageInfo { hasNextPage endCursor }
             nodes { ${STATUS_ORDER_FIELDS} }
           }
