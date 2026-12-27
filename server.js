@@ -97,7 +97,7 @@ function isAgbAccepted(value) {
 const statusCrypto = require("crypto");
 const STATUS_SHOP = "7456d9-4.myshopify.com";
 const STATUS_API_VERSION = "2026-10";
-const STATUS_PROXY_PATH = "/apps/midlifeart-status";
+const STATUS_PROXY_PATH = "/apps/midlifeart-kundenstatus";
 const STATUS_NAMESPACE = "midlifeart";
 const STATUS_ORDER_KEY = "submission_progress";
 const STATUS_PAYOUT_KEY = "payout_submitted_at";
