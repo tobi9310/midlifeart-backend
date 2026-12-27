@@ -1533,9 +1533,9 @@ app.post(
           "🛑 Kontakt-Spam geblockt: Honeypot"
         );
 
-        // Absichtlich Erfolg vortäuschen.
-        return res.status(200).json({
-          message: "Nachricht erfolgreich versendet."
+        // Keine Zustellbestätigung, wenn der Spamfilter die Nachricht verwirft.
+        return res.status(422).json({
+          error: "Deine Nachricht konnte nicht übermittelt werden. Bitte überprüfe deine Angaben."
         });
 
       }
@@ -1567,8 +1567,8 @@ app.post(
           seconds
         );
 
-        return res.status(200).json({
-          message: "Nachricht erfolgreich versendet."
+        return res.status(429).json({
+          error: "Bitte warte einen kurzen Moment und sende deine Nachricht dann erneut."
         });
 
       }
@@ -1587,8 +1587,8 @@ app.post(
           kontaktGetIp(req)
         );
 
-        return res.status(200).json({
-          message: "Nachricht erfolgreich versendet."
+        return res.status(429).json({
+          error: "Du hast in kurzer Zeit mehrere Anfragen gesendet. Bitte versuche es in 15 Minuten erneut."
         });
 
       }
@@ -1668,7 +1668,7 @@ app.post(
 
 
       /*
-       * Ab 5 Punkten wird still geblockt.
+       * Ab 5 Punkten wird geblockt, ohne die Filterregeln offenzulegen.
        *
        * Beispiele:
        *
@@ -1691,8 +1691,8 @@ app.post(
           }
         );
 
-        return res.status(200).json({
-          message: "Nachricht erfolgreich versendet."
+        return res.status(422).json({
+          error: "Deine Nachricht konnte nicht übermittelt werden. Bitte überprüfe deine Angaben."
         });
 
       }
@@ -1819,6 +1819,7 @@ app.post(
 
 
       res.status(200).json({
+        sent: true,
         message:
           "Nachricht erfolgreich versendet."
       });
