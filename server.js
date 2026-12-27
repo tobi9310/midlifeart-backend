@@ -90,6 +90,349 @@ function isAgbAccepted(value) {
  *  ROUTES
  *  ------------------------------ */
 
+/** Kundenbereich: authentifizierter Bestellfortschritt (neue, getrennte Funktion).
+ * Keine neuen Dateien, Bankdaten oder Formularinhalte in Shopify speichern.
+ * Bestehende Formulare ohne Status-Header bleiben vollständig kompatibel.
+ */
+const statusCrypto = require("crypto");
+const STATUS_SHOP = "7456d9-4.myshopify.com";
+const STATUS_API_VERSION = "2026-10";
+const STATUS_PROXY_PATH = "/apps/midlifeart-status";
+const STATUS_NAMESPACE = "midlifeart";
+const STATUS_ORDER_KEY = "submission_progress";
+const STATUS_PAYOUT_KEY = "payout_submitted_at";
+const STATUS_COVER_PRODUCT = "gid://shopify/Product/10127517057351";
+const STATUS_TOKEN_SECONDS = 30 * 60;
+
+class CustomerStatusError extends Error {
+  constructor(httpStatus, message) { super(message); this.httpStatus = httpStatus; }
+}
+function statusConfig() {
+  const secret = process.env.SHOPIFY_STATUS_APP_SECRET;
+  const token = process.env.SHOPIFY_STATUS_API_TOKEN;
+  const start = Date.parse(process.env.SHOPIFY_STATUS_START_AT || "");
+  if (!secret || !token || !Number.isFinite(start)) {
+    throw new CustomerStatusError(503, "Der Projektfortschritt ist vorübergehend nicht verfügbar.");
+  }
+  return { secret, token, start };
+}
+function statusEqualHex(actual, expected) {
+  if (!/^[a-f0-9]{64}$/i.test(actual || "")) return false;
+  return statusCrypto.timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"));
+}
+function statusHmac(secret, value) {
+  return statusCrypto.createHmac("sha256", secret).update(value).digest("hex");
+}
+function statusIdentity(req, config) {
+  // Dieser GET-Endpunkt akzeptiert bewusst KEINE frei wählbaren Query-Parameter.
+  // Nur die vier Shopify-Parameter plus Signatur, je exakt einmal. Damit werden
+  // mehrdeutige HMAC-Eingaben mit eingebetteten oder doppelten Parametern abgelehnt.
+  const raw = String(req.originalUrl || "");
+  if (raw.length > 2048) throw new CustomerStatusError(401, "Ungültige Shopify-Anfrage.");
+  const params = new URL(raw, "https://" + STATUS_SHOP).searchParams;
+  const names = ["logged_in_customer_id", "path_prefix", "shop", "timestamp", "signature"];
+  if ([...params].length !== names.length || names.some(name => params.getAll(name).length !== 1)) {
+    throw new CustomerStatusError(401, "Ungültige Shopify-Anfrage.");
+  }
+  const customer = params.get("logged_in_customer_id");
+  const path = params.get("path_prefix");
+  const shop = params.get("shop");
+  const ts = params.get("timestamp");
+  if (shop !== STATUS_SHOP || path !== STATUS_PROXY_PATH ||
+      !/^\d{1,20}$/.test(customer || "") || !/^\d{10}$/.test(ts || "") ||
+      Math.abs(Math.floor(Date.now() / 1000) - Number(ts)) > 300) {
+    throw new CustomerStatusError(401, "Bitte melde dich erneut im Kundenbereich an.");
+  }
+  const signed = names.filter(name => name !== "signature")
+    .map(name => name + "=" + params.get(name))
+    .sort((a,b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).join("");
+  if (!statusEqualHex(params.get("signature"), statusHmac(config.secret, signed))) {
+    throw new CustomerStatusError(401, "Ungültige Shopify-Signatur.");
+  }
+  return customer;
+}
+function statusIssueToken(customer, config) {
+  const now = Math.floor(Date.now() / 1000);
+  const payload = Buffer.from(JSON.stringify({ v:1, customer, iat:now, exp:now+STATUS_TOKEN_SECONDS })).toString("base64url");
+  return payload + "." + statusHmac(config.secret, "midlifeart-status:v1:" + payload);
+}
+function statusReadToken(token, config) {
+  if (typeof token !== "string" || token.length > 1024) throw new CustomerStatusError(401, "Bitte melde dich erneut an.");
+  const parts = token.split(".");
+  if (parts.length !== 2 || !/^[A-Za-z0-9_-]+$/.test(parts[0]) ||
+      !statusEqualHex(parts[1], statusHmac(config.secret, "midlifeart-status:v1:" + parts[0]))) {
+    throw new CustomerStatusError(401, "Bitte melde dich erneut an.");
+  }
+  let data;
+  try { data = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")); }
+  catch (_) { throw new CustomerStatusError(401, "Bitte melde dich erneut an."); }
+  const now = Math.floor(Date.now() / 1000);
+  if (!data || data.v !== 1 || !/^\d{1,20}$/.test(data.customer || "") ||
+      !Number.isInteger(data.iat) || !Number.isInteger(data.exp) ||
+      data.iat > now + 30 || data.exp <= now || data.exp !== data.iat + STATUS_TOKEN_SECONDS) {
+    throw new CustomerStatusError(401, "Deine Anmeldung ist abgelaufen. Bitte lade den Kundenbereich neu.");
+  }
+  return data.customer;
+}
+async function statusShopify(config, query, variables) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    const response = await fetch("https://" + STATUS_SHOP + "/admin/api/" + STATUS_API_VERSION + "/graphql.json", {
+      method:"POST",
+      headers:{ "Content-Type":"application/json", "X-Shopify-Access-Token":config.token },
+      body:JSON.stringify({query,variables}), signal:controller.signal
+    });
+    const data = await response.json();
+    if (!response.ok || data.errors?.length || !data.data) {
+      // Keine Daten, Header oder Zugangsschlüssel aus Shopify-Antworten protokollieren.
+      throw new Error("Status API HTTP " + response.status + " / GraphQL-Anfrage fehlgeschlagen.");
+    }
+    return data.data;
+  } finally { clearTimeout(timeout); }
+}
+const STATUS_ORDER_FIELDS = `
+  id name createdAt cancelledAt closed displayFinancialStatus
+  customer { id }
+  progress: metafield(namespace: "midlifeart", key: "submission_progress") { value compareDigest }
+  lineItems(first: 20) {
+    pageInfo { hasNextPage }
+    nodes { title name currentQuantity customAttributes { key value } product { id } }
+  }
+`;
+function statusDate(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value)) ? value : null;
+}
+function statusProgress(order) {
+  try {
+    const p = JSON.parse(order.progress?.value || "{}");
+    return { print:statusDate(p?.print), cover:statusDate(p?.cover) };
+  } catch (_) { return {print:null,cover:null}; }
+}
+function statusPaid(order) {
+  return ["PAID", "PARTIALLY_REFUNDED"].includes(order.displayFinancialStatus);
+}
+function statusExcluded(order) {
+  return !!order.cancelledAt || ["REFUNDED","VOIDED"].includes(order.displayFinancialStatus);
+}
+function statusClassify(order) {
+  const lines = order.lineItems?.nodes || [];
+  const print = []; let covers=0, ambiguous=false;
+  for (const line of lines) {
+    if (line.currentQuantity <= 0) continue;
+    const title = String(line.title || line.name || "").trim();
+    const props = new Map((line.customAttributes || []).map(kv => [kv.key, String(kv.value || "").trim()]));
+    const variant = String(props.get("Variante") || "").toLowerCase();
+    if (props.get("_mla_probeexemplar") === "1" || title === "Probeexemplar für dein Buch") {
+      print.push("probeexemplar");
+      if (line.currentQuantity !== 1) ambiguous=true;
+    } else if (title.includes("Druckpaket: Buchdruck") || String(line.name||"").includes("Druckpaket: Buchdruck")) {
+      if (variant === "mit midlifeart verkaufen" || variant === "veröffentlichen") print.push("verkaufen");
+      else if (variant === "für dich drucken") print.push("fuer-dich");
+      else { print.push("unbekannt"); ambiguous=true; }
+      if (line.currentQuantity !== 1) ambiguous=true;
+    } else if (line.product?.id === STATUS_COVER_PRODUCT ||
+      title === "Professionelles Buchcover gestalten lassen – individuell & druckfertig") {
+      covers += Number(line.currentQuantity) || 0;
+    }
+  }
+  const relevant = print.length > 0 || covers > 0;
+  if (!relevant) return null;
+  if (order.lineItems?.pageInfo?.hasNextPage || print.length > 1 || covers > 1) ambiguous=true;
+  return { print:print[0] || null, cover:covers>0, ambiguous, publication:print.includes("verkaufen") };
+}
+function statusOrderView(order, payout, config) {
+  if (statusExcluded(order)) return null;
+  const kind=statusClassify(order);
+  if (!kind) return null;
+  const progress=statusProgress(order);
+  const legacy=Date.parse(order.createdAt)<config.start && !progress.print && !progress.cover;
+  const tasks=[];
+  if (kind.cover) tasks.push({key:"cover", label:"Cover-Briefing übermitteln", submittedAt:progress.cover});
+  if (kind.print) tasks.push({key:"print", label:kind.publication?"Druckdaten und Buchinserat übermitteln":"Druckdaten übermitteln", submittedAt:progress.print});
+  if (kind.publication) tasks.push({key:"payout", label:"Auszahlungskonto hinterlegen", submittedAt:payout});
+  const allDone=tasks.length>0 && tasks.every(t=>!!t.submittedAt);
+  let state;
+  if (!statusPaid(order)) state="payment_pending";
+  else if (kind.ambiguous) state="manual";
+  else if (legacy) state=order.closed?"legacy_closed":"legacy";
+  else if (allDone) state=order.closed?"completed":"received";
+  else state="active";
+  return {
+    id:order.id, name:order.name, createdAt:order.createdAt, state,
+    closed:!!order.closed, printType:kind.print, cover:kind.cover, publication:kind.publication,
+    // Für Altbestellungen und komplexe Aufträge keine fiktiven offenen Aufgaben anzeigen.
+    tasks:kind.ambiguous || legacy || !statusPaid(order) ? [] : tasks
+  };
+}
+async function statusDashboard(config, customer) {
+  const id="gid://shopify/Customer/"+customer;
+  let cursor=null, payout=null, payoutOrderId=null, orders=[], more=false;
+  // Begrenzte, paginierte Abfrage. Normalerweise nur eine Anfrage pro Kundenkonto.
+  for (let page=0;page<10;page++) {
+    const data=await statusShopify(config,`
+      query MidlifeartCustomerStatus($id: ID!, $cursor: String) {
+        customer(id:$id) {
+          id
+          payout: metafield(namespace:"midlifeart", key:"payout_submitted_at") { value }
+          orders(first:15, after:$cursor, reverse:true) {
+            pageInfo { hasNextPage endCursor }
+            nodes { ${STATUS_ORDER_FIELDS} }
+          }
+        }
+      }`,{id,cursor});
+    const c=data.customer;
+    if (!c || c.id!==id) throw new CustomerStatusError(403,"Dieses Kundenkonto wurde nicht gefunden.");
+    payout=statusDate(c.payout?.value);
+    for(const order of c.orders.nodes || []) {
+      if (order.customer?.id!==id || statusExcluded(order)) continue;
+      const view=statusOrderView(order,payout,config);
+      if (!view) continue;
+      orders.push(view);
+      if (!payoutOrderId && view.publication && statusPaid(order)) payoutOrderId=order.id;
+    }
+    more=!!c.orders.pageInfo.hasNextPage;
+    cursor=c.orders.pageInfo.endCursor;
+    if(!more || !cursor) break;
+  }
+  return {orders,payoutSubmittedAt:payout,payoutOrderId,hasMore:more};
+}
+app.get("/customer-status", async (req,res) => {
+  res.set("Cache-Control","private, no-store, max-age=0");
+  res.set("Pragma","no-cache");
+  try {
+    const config=statusConfig();
+    const customer=statusIdentity(req,config);
+    const dashboard=await statusDashboard(config,customer);
+    res.status(200).json({ ...dashboard, token:statusIssueToken(customer,config) });
+  } catch (error) {
+    if (error instanceof CustomerStatusError) return res.status(error.httpStatus).json({error:error.message});
+    console.error("Kundenstatus: Shopify-Abfrage fehlgeschlagen.");
+    res.status(503).json({error:"Der Projektfortschritt ist vorübergehend nicht verfügbar."});
+  }
+});
+function statusHeader(req,name) { return req.headers?.[name]; }
+function statusOrderNumber(value) { return String(value||"").trim().replace(/^#/,""); }
+async function statusLoadOrder(config, id, customer) {
+  const data=await statusShopify(config,`
+    query MidlifeartStatusOrder($id:ID!) { order(id:$id) { ${STATUS_ORDER_FIELDS} } }
+  `,{id});
+  const order=data.order;
+  if(!order || order.id!==id || order.customer?.id!=="gid://shopify/Customer/"+customer ||
+      statusExcluded(order) || !statusPaid(order)) {
+    throw new CustomerStatusError(403,"Diese Bestellung steht für die Datenübermittlung nicht zur Verfügung.");
+  }
+  return order;
+}
+function statusValidateTask(order, kind, body, customer) {
+  const type=statusClassify(order);
+  if (!type) throw new CustomerStatusError(403,"Diese Leistung wurde nicht in der Bestellung gefunden.");
+  if (kind==="payout") {
+    if (!type.publication || String(body.customer_id||"")!==customer) {
+      throw new CustomerStatusError(403,"Das Auszahlungskonto konnte nicht zugeordnet werden.");
+    }
+    return;
+  }
+  if (type.ambiguous) throw new CustomerStatusError(409,"Diese Bestellung enthält mehrere oder unklare Projekte. Bitte nutze unsere persönliche Unterstützung.");
+  if (kind==="cover") {
+    if (!type.cover || statusOrderNumber(body.orderNumber)!==statusOrderNumber(order.name)) {
+      throw new CustomerStatusError(403,"Die Cover-Bestellung konnte nicht zugeordnet werden.");
+    }
+  } else if (kind==="print") {
+    const expected=type.publication?"ja":"nein";
+    if (!type.print || type.print!==String(body.bestellart||"").trim() ||
+      String(body.inklusivleistungen||"").trim().toLowerCase()!==expected ||
+      statusOrderNumber(body.bestellnummer)!==statusOrderNumber(order.name) ||
+      String(body.customer_id||"")!==customer) {
+      throw new CustomerStatusError(403,"Bestellnummer oder Bestellart stimmen nicht mit der Bestellung überein.");
+    }
+  } else throw new CustomerStatusError(400,"Unbekannte Aufgabe.");
+}
+async function statusPrepare(req, kind, body) {
+  const signedToken=statusHeader(req,"x-midlifeart-status-token");
+  const orderId=statusHeader(req,"x-midlifeart-order-id");
+  if (signedToken === undefined && orderId === undefined) return null; // bisheriges Formular, kein Shopify-Schreibzugriff
+  try {
+    const config=statusConfig();
+    const customer=statusReadToken(signedToken,config);
+    if (!/^gid:\/\/shopify\/Order\/\d{1,20}$/.test(orderId || "")) {
+      throw new CustomerStatusError(400,"Bitte wähle eine gültige Bestellung.");
+    }
+    const order=await statusLoadOrder(config,orderId,customer);
+    statusValidateTask(order,kind,body,customer);
+    return {config, customer, orderId, kind, expectedPrintType:statusClassify(order)?.print};
+  } catch(error) {
+    if (error instanceof CustomerStatusError) throw error;
+    throw new CustomerStatusError(503,"Die Bestellung konnte momentan nicht verifiziert werden. Es wurde noch nichts übermittelt.");
+  }
+}
+async function statusSetMetafield(config, input) {
+  const data=await statusShopify(config,`
+    mutation MidlifeartStatusSave($fields:[MetafieldsSetInput!]!) {
+      metafieldsSet(metafields:$fields) { userErrors { code message } }
+    }`,{fields:[input]});
+  const errors=data.metafieldsSet?.userErrors;
+  if (!Array.isArray(errors)) throw new Error("Status-Mutation unvollständig.");
+  return errors;
+}
+async function statusRecord(ctx, at) {
+  // Nach erfolgreichem Mailversand erneut prüfen; zwischenzeitliche Stornos respektieren.
+  if (ctx.kind==="payout") {
+    const order=await statusLoadOrder(ctx.config,ctx.orderId,ctx.customer);
+    if (!statusClassify(order)?.publication) throw new Error("Auszahlungskonto nicht mehr zugeordnet.");
+    const id="gid://shopify/Customer/"+ctx.customer;
+    for(let n=0;n<3;n++) {
+      const current=await statusShopify(ctx.config,`
+        query MidlifeartPayoutStatus($id:ID!) {
+          customer(id:$id) { id payout: metafield(namespace:"midlifeart",key:"payout_submitted_at") { value compareDigest } }
+        }`,{id});
+      const c=current.customer;
+      if(!c || c.id!==id) throw new Error("Kundenkonto nicht gefunden.");
+      const previous=statusDate(c.payout?.value);
+      if(previous && Date.parse(previous)>=Date.parse(at)) return;
+      const errors=await statusSetMetafield(ctx.config,{
+        ownerId:id, namespace:STATUS_NAMESPACE, key:STATUS_PAYOUT_KEY,
+        type:"date_time", value:at, compareDigest:c.payout?.compareDigest ?? null
+      });
+      if(!errors.length) return;
+      if(!errors.every(e=>e.code==="STALE_OBJECT")) throw new Error("Status konnte nicht gespeichert werden.");
+    }
+    throw new Error("Konflikt beim Speichern des Auszahlungskontos.");
+  }
+  // Optimistische Sperre: gleichzeitig übermittelte Cover-/Druckdaten überschreiben einander nicht.
+  for(let n=0;n<3;n++) {
+    const order=await statusLoadOrder(ctx.config,ctx.orderId,ctx.customer);
+    const type=statusClassify(order);
+    if (!type || type.ambiguous || (ctx.kind==="cover"?!type.cover:(!type.print || type.print!==ctx.expectedPrintType))) throw new Error("Aufgabe nicht mehr zugeordnet.");
+    const next=statusProgress(order);
+    if (!next[ctx.kind] || Date.parse(at)>Date.parse(next[ctx.kind])) next[ctx.kind]=at;
+    const errors=await statusSetMetafield(ctx.config,{
+      ownerId:ctx.orderId, namespace:STATUS_NAMESPACE, key:STATUS_ORDER_KEY,
+      type:"json", value:JSON.stringify(next), compareDigest:order.progress?.compareDigest ?? null
+    });
+    if(!errors.length) return;
+    if(!errors.every(e=>e.code==="STALE_OBJECT")) throw new Error("Status konnte nicht gespeichert werden.");
+  }
+  throw new Error("Konflikt beim Speichern des Projektstatus.");
+}
+async function statusReceipt(ctx) {
+  if (!ctx) return {}; // bisherige Antwort unverändert
+  const submittedAt=new Date().toISOString();
+  try {
+    await statusRecord(ctx,submittedAt);
+    return {statusSaved:true,submittedAt};
+  } catch (_) {
+    // Die Mail wurde bereits erfolgreich an Brevo übergeben. NICHT erneut absenden lassen.
+    console.error("Kundenstatus: Versand erfolgreich, Status konnte nicht dauerhaft gespeichert werden.");
+    return {statusSaved:false,submittedAt,warning:"Deine Übermittlung war erfolgreich; der dauerhafte Projektstatus konnte momentan nicht aktualisiert werden."};
+  }
+}
+function statusHandleError(res,error) {
+  if (!(error instanceof CustomerStatusError)) return false;
+  res.status(error.httpStatus).json({error:error.message});
+  return true;
+}
+
 /** Auszahlungskonto-Formular */
 app.post("/submit", upload.none(), async (req, res) => {
   try {
@@ -209,6 +552,7 @@ app.post("/submit", upload.none(), async (req, res) => {
       text += `${label}: ${formData[key]}\n`;
     }
 
+    const statusContext = await statusPrepare(req, "payout", formData);
     await sendBrevoMail({
       to: RECEIVER_EMAIL,
       subject: "Neue Bankdaten vom Kunden",
@@ -217,8 +561,10 @@ app.post("/submit", upload.none(), async (req, res) => {
 
     res.status(200).json({
       message: "Auszahlungsdaten erfolgreich gesendet.",
+      ...(await statusReceipt(statusContext)),
     });
   } catch (error) {
+    if (statusHandleError(res,error)) return;
     console.error("Fehler bei /submit:", error);
     res.status(500).json({ error: "Fehler beim E-Mail-Versand." });
   }
@@ -319,6 +665,7 @@ app.post(
       att.push({ name: inhalt.originalname, contentBase64: inhalt.buffer.toString("base64") });
       if (autorenbild) att.push({ name: autorenbild.originalname, contentBase64: autorenbild.buffer.toString("base64") });
 
+      const statusContext = await statusPrepare(req, "print", data);
       await sendBrevoMail({
         to: RECEIVER_EMAIL,
         subject: "Neuer Druckdaten-Upload vom Kunden",
@@ -327,8 +674,9 @@ app.post(
         attachments: att,
       });
 
-      res.status(200).json({ message: "Upload erfolgreich übermittelt." });
+      res.status(200).json({ message: "Upload erfolgreich übermittelt.", ...(await statusReceipt(statusContext)) });
     } catch (error) {
+      if (statusHandleError(res,error)) return;
       console.error("Fehler bei /upload:", error);
       res.status(500).json({ error: "Upload fehlgeschlagen." });
     }
@@ -521,6 +869,16 @@ app.post("/cover-order", upload.array("files", 20), async (req, res) => {
       });
     });
 
+    const statusContext = await statusPrepare(req, "cover", req.body || {});
+    if (statusContext) {
+      const body = req.body || {};
+      const required = ["name","orderNumber","bookTitle","bookFormat","pageCount","notes","contactEmail"];
+      if (required.some(key => !String(body[key] || "").trim()) ||
+          !Number.isInteger(Number(body.pageCount)) || Number(body.pageCount)<1 ||
+          (body.bookFormat==="Anderes Format" && !String(body.customFormat||"").trim())) {
+        return res.status(400).json({error:"Bitte fülle das Cover-Briefing vollständig und korrekt aus."});
+      }
+    }
     await sendBrevoMail({
       to: RECEIVER_EMAIL,
       subject: "Neues Cover-Briefing vom Kunden",
@@ -529,8 +887,9 @@ app.post("/cover-order", upload.array("files", 20), async (req, res) => {
       attachments,
     });
 
-    res.status(200).json({ ok: true, message: "Cover-Briefing übermittelt." });
+    res.status(200).json({ ok: true, message: "Cover-Briefing übermittelt.", ...(await statusReceipt(statusContext)) });
   } catch (error) {
+    if (statusHandleError(res,error)) return;
     console.error("Fehler bei /cover-order:", error);
     res.status(500).json({ error: "Cover-Briefing konnte nicht gesendet werden." });
   }
