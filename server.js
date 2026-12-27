@@ -108,13 +108,14 @@ class CustomerStatusError extends Error {
   constructor(httpStatus, message) { super(message); this.httpStatus = httpStatus; }
 }
 function statusConfig() {
-  const secret = process.env.SHOPIFY_STATUS_APP_SECRET;
-  const token = process.env.SHOPIFY_STATUS_API_TOKEN;
+  const secret = String(process.env.SHOPIFY_STATUS_APP_SECRET || "").trim();
+  const clientId = String(process.env.SHOPIFY_STATUS_CLIENT_ID || "").trim();
+  const token = String(process.env.SHOPIFY_STATUS_API_TOKEN || "").trim(); // optional, nur für bestehende statische Status-Tokens
   const start = Date.parse(process.env.SHOPIFY_STATUS_START_AT || "");
-  if (!secret || !token || !Number.isFinite(start)) {
+  if (!secret || (!clientId && !token) || !Number.isFinite(start)) {
     throw new CustomerStatusError(503, "Der Projektfortschritt ist vorübergehend nicht verfügbar.");
   }
-  return { secret, token, start };
+  return { secret, clientId, token, start };
 }
 function statusEqualHex(actual, expected) {
   if (!/^[a-f0-9]{64}$/i.test(actual || "")) return false;
@@ -174,22 +175,67 @@ function statusReadToken(token, config) {
   }
   return data.customer;
 }
+// Separater, automatisch erneuerter Admin-API-Token für den Kundenstatus.
+// Keine Änderung an bestehenden Render-Variablen oder am Konfigurator-Token.
+let statusCachedAccess = null, statusAccessFlight = null;
+async function statusAccessToken(config, rejectedToken = null) {
+  if (config.token) return config.token; // gezielt hinterlegter Status-Token, falls vorhanden
+  if (statusCachedAccess?.token === rejectedToken) statusCachedAccess=null;
+  if (statusCachedAccess && statusCachedAccess.expiresAt>Date.now()) return statusCachedAccess.token;
+  if (statusAccessFlight) return statusAccessFlight;
+  statusAccessFlight=(async()=>{
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),12000);
+    try {
+      const response=await fetch("https://"+STATUS_SHOP+"/admin/oauth/access_token",{
+        method:"POST", headers:{"Content-Type":"application/x-www-form-urlencoded"},
+        body:new URLSearchParams({grant_type:"client_credentials",client_id:config.clientId,client_secret:config.secret}).toString(),
+        signal:controller.signal
+      });
+      const data=await response.json();
+      if(!response.ok || typeof data.access_token!=="string" || !data.access_token ||
+        !Number.isFinite(Number(data.expires_in)) || Number(data.expires_in)<=60) {
+        console.error("Kundenstatus: Shopify-Token konnte nicht abgerufen werden (HTTP "+response.status+").");
+        throw new Error("Status-Zugriffstoken nicht verfügbar.");
+      }
+      const scopes=new Set(String(data.scope||"").split(",").map(x=>x.trim()));
+      const missing=["write_orders","write_customers","read_all_orders"].filter(x=>!scopes.has(x));
+      if(missing.length || (!scopes.has("read_products") && !scopes.has("write_products"))) {
+        console.error("Kundenstatus: erforderliche Shopify-Berechtigungen fehlen: "+(missing.join(",")||"read_products"));
+        throw new Error("Status-Berechtigungen fehlen.");
+      }
+      statusCachedAccess={token:data.access_token,expiresAt:Date.now()+Number(data.expires_in)*1000-60000};
+      return statusCachedAccess.token;
+    }finally{clearTimeout(timeout);}
+  })();
+  try{return await statusAccessFlight;}
+  finally{statusAccessFlight=null;}
+}
 async function statusShopify(config, query, variables) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
-  try {
-    const response = await fetch("https://" + STATUS_SHOP + "/admin/api/" + STATUS_API_VERSION + "/graphql.json", {
-      method:"POST",
-      headers:{ "Content-Type":"application/json", "X-Shopify-Access-Token":config.token },
-      body:JSON.stringify({query,variables}), signal:controller.signal
-    });
-    const data = await response.json();
-    if (!response.ok || data.errors?.length || !data.data) {
-      // Keine Daten, Header oder Zugangsschlüssel aus Shopify-Antworten protokollieren.
-      throw new Error("Status API HTTP " + response.status + " / GraphQL-Anfrage fehlgeschlagen.");
-    }
-    return data.data;
-  } finally { clearTimeout(timeout); }
+  let accessToken=await statusAccessToken(config);
+  for(let attempt=0;attempt<2;attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch("https://" + STATUS_SHOP + "/admin/api/" + STATUS_API_VERSION + "/graphql.json", {
+        method:"POST",
+        headers:{ "Content-Type":"application/json", "X-Shopify-Access-Token":accessToken },
+        body:JSON.stringify({query,variables}), signal:controller.signal
+      });
+      // Nur bei ausdrücklicher Ablehnung des Tokens einmal erneut authentifizieren.
+      if(response.status===401 && !config.token && attempt===0) {
+        accessToken=await statusAccessToken(config,accessToken);
+        continue;
+      }
+      const data = await response.json();
+      if (!response.ok || data.errors?.length || !data.data) {
+        // Keine Daten, Header oder Zugangsschlüssel aus Shopify-Antworten protokollieren.
+        throw new Error("Status API HTTP " + response.status + " / GraphQL-Anfrage fehlgeschlagen.");
+      }
+      return data.data;
+    } finally { clearTimeout(timeout); }
+  }
+  throw new Error("Status API nicht verfügbar.");
 }
 const STATUS_ORDER_FIELDS = `
   id name createdAt cancelledAt closed displayFinancialStatus
