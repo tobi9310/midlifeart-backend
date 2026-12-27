@@ -778,6 +778,10 @@ app.post("/reorder-request", upload.none(), async (req, res) => {
   try {
     const {
       bestellnummer = "",
+      anfrage_typ = "",
+      anzahl = "",
+      lieferziel = "",
+      anmerkungen = "",
       buchtitel = "",
       contactEmail = "",
       customer_id = "",
@@ -790,6 +794,14 @@ app.post("/reorder-request", upload.none(), async (req, res) => {
     const orderNumber = String(bestellnummer).trim();
     const bookTitle = String(buchtitel).trim();
     const email = String(contactEmail).trim();
+    // Die neue Anfrage benötigt noch keine Bestellung. Alte Formularversionen
+    // bleiben während der Umstellung weiterhin kompatibel.
+    const isInquiry = anfrage_typ === "nachbestellung" ||
+      [anzahl, lieferziel, anmerkungen].some(value => value !== "");
+    const quantity = String(anzahl).trim();
+    const destination = lieferziel === "zuhause" ? "Zu mir nach Hause" :
+      lieferziel === "midlifeart" ? "Zu Midlifeart – für den weiteren Verkauf" : "";
+    const notes = String(anmerkungen).trim();
 
     if (!isAgbAccepted(agbAccepted)) {
       return res.status(400).json({
@@ -797,7 +809,7 @@ app.post("/reorder-request", upload.none(), async (req, res) => {
       });
     }
 
-    if (!orderNumber) {
+    if (!isInquiry && !orderNumber) {
       return res.status(400).json({
         error: "Bitte trage deine Bestellnummer ein.",
       });
@@ -815,10 +827,24 @@ app.post("/reorder-request", upload.none(), async (req, res) => {
       });
     }
 
+    if (isInquiry) {
+      if (!/^[1-9]\d*$/.test(quantity) || !Number.isSafeInteger(Number(quantity))) {
+        return res.status(400).json({error: "Bitte gib eine gültige Anzahl an Exemplaren ein."});
+      }
+      if (!destination) {
+        return res.status(400).json({error: "Bitte wähle aus, wohin die Bücher geliefert werden sollen."});
+      }
+      if (notes.length > 2000) {
+        return res.status(400).json({error: "Bitte kürze deine Anmerkungen auf höchstens 2000 Zeichen."});
+      }
+    }
+
     const text =
       `Neue Nachbestellung (Kundenbereich)\n\n` +
-      `Neue Bestellnummer: ${orderNumber}\n` +
+      (isInquiry ? "Anfrage – Bestellung muss noch manuell angelegt werden.\n" :
+        `Neue Bestellnummer: ${orderNumber}\n`) +
       `Bestehendes Buchprojekt: ${bookTitle}\n` +
+      (isInquiry ? `Exemplare: ${quantity}\nLieferziel: ${destination}\nAnmerkungen: ${notes || "-"}\n` : "") +
       `Kontakt-E-Mail: ${email}\n` +
       `Shopify-Kunde: ${String(customer_name || "-").trim() || "-"}\n` +
       `Shopify-Kunden-E-Mail: ${String(customer_email || "-").trim() || "-"}\n` +
@@ -831,14 +857,14 @@ app.post("/reorder-request", upload.none(), async (req, res) => {
 
     await sendBrevoMail({
       to: RECEIVER_EMAIL,
-      subject: `Nachbestellung: ${bookTitle} – ${orderNumber}`,
+      subject: isInquiry ? `Nachbestellung: ${bookTitle}` : `Nachbestellung: ${bookTitle} – ${orderNumber}`,
       text,
       replyTo: email,
     });
 
     res.status(200).json({
       ok: true,
-      message: "Nachbestellung erfolgreich übermittelt.",
+      message: isInquiry ? "Nachbestellung erfolgreich angefragt." : "Nachbestellung erfolgreich übermittelt.",
     });
 
   } catch (error) {
