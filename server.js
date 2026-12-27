@@ -1,4 +1,4 @@
-/**
+/*
  * server.js — Midlifeart Backend (Render)
  * Stabiler Mailversand via Brevo HTTP API (kein SMTP)
  */
@@ -309,13 +309,15 @@ app.post(
       const att = [];
       const fileList = [cover, inhalt, autorenbild].filter(Boolean);
 
+      // Kein Erfolg ohne alle Anhänge: Anfrage ablehnen, statt eine unvollständige Mail zu senden.
       if (totalBytes(fileList) > MAX_ATTACH_BYTES) {
-        text += `\n⚠️ Hinweis: Anhänge waren größer als ${MAX_ATTACH_BYTES / (1024 * 1024)}MB und wurden nicht als Mail-Anhang versendet.\n`;
-      } else {
-        att.push({ name: cover.originalname, contentBase64: cover.buffer.toString("base64") });
-        att.push({ name: inhalt.originalname, contentBase64: inhalt.buffer.toString("base64") });
-        if (autorenbild) att.push({ name: autorenbild.originalname, contentBase64: autorenbild.buffer.toString("base64") });
+        return res.status(413).json({
+          error: "Deine Dateien dürfen zusammen höchstens 20 MB groß sein. Bitte verkleinere sie oder kontaktiere uns.",
+        });
       }
+      att.push({ name: cover.originalname, contentBase64: cover.buffer.toString("base64") });
+      att.push({ name: inhalt.originalname, contentBase64: inhalt.buffer.toString("base64") });
+      if (autorenbild) att.push({ name: autorenbild.originalname, contentBase64: autorenbild.buffer.toString("base64") });
 
       await sendBrevoMail({
         to: RECEIVER_EMAIL,
@@ -508,15 +510,16 @@ app.post("/cover-order", upload.array("files", 20), async (req, res) => {
 
     const attachments = [];
     if (totalBytes(files) > MAX_ATTACH_BYTES) {
-      text += `\n⚠️ Hinweis: Anhänge waren größer als ${MAX_ATTACH_BYTES / (1024 * 1024)}MB und wurden nicht als Mail-Anhang versendet.\n`;
-    } else {
-      files.forEach((f) => {
-        attachments.push({
-          name: f.originalname || "upload",
-          contentBase64: f.buffer.toString("base64"),
-        });
+      return res.status(413).json({
+        error: "Deine Dateien dürfen zusammen höchstens 20 MB groß sein. Bitte verkleinere sie oder kontaktiere uns.",
       });
     }
+    files.forEach((f) => {
+      attachments.push({
+        name: f.originalname || "upload",
+        contentBase64: f.buffer.toString("base64"),
+      });
+    });
 
     await sendBrevoMail({
       to: RECEIVER_EMAIL,
